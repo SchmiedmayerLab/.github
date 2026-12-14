@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,7 +55,7 @@ class ProjectHeaderTests(unittest.TestCase):
     def setUpClass(cls):
         cls.validator = validator_source(WORKFLOW.read_text())
 
-    def run_validator(self, files=None):
+    def run_validator(self, files=None, repository="example/example"):
         with tempfile.TemporaryDirectory(prefix="project-headers-") as temporary:
             root = Path(temporary)
             fixture = {"README.md": "<!--\n" + declaration() + "\n-->\n"}
@@ -68,6 +69,7 @@ class ProjectHeaderTests(unittest.TestCase):
                 cwd=root,
                 capture_output=True,
                 text=True,
+                env={**os.environ, "GITHUB_REPOSITORY": repository},
                 timeout=10,
                 check=False,
             )
@@ -163,6 +165,27 @@ class ProjectHeaderTests(unittest.TestCase):
 
     def test_missing_copyright_does_not_hide_a_mismatched_header(self):
         self.assert_fails({"source.py": "# " + declaration(OTHER_PROJECT)}, "source.py", OTHER_PROJECT)
+
+    def test_same_lab_upstream_notice_exceptions_are_scoped_to_trove_snapshots(self):
+        notice = declaration(OTHER_PROJECT) + "\n" + HOLDER
+        path = "TroveInfrastructure/validator/snapshot/9979c5e1d9f2a67a05c8dcc78cf33e133f89171e/LICENSE.md"
+        for repository in ("SchmiedmayerLab/Trove", "example/Trove"):
+            with self.subTest(repository=repository):
+                result = self.run_validator({path: notice}, repository=repository)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                message = ("upstream notice differs from its pinned copy"
+                           if repository.startswith("SchmiedmayerLab/") else OTHER_PROJECT)
+                self.assertIn(message, result.stdout)
+
+    def test_scanned_repository_cannot_add_a_project_header_exception(self):
+        notice = declaration(OTHER_PROJECT) + "\n" + HOLDER
+        label = hashlib.sha256(notice.encode()).hexdigest()
+        result = self.run_validator({
+            "SOURCE.md": notice,
+            ".github/vendored-project-headers.json": json.dumps({"SOURCE.md": label}),
+        }, repository="SchmiedmayerLab/Trove")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(OTHER_PROJECT, result.stdout)
 
     def test_git_metadata_is_not_scanned(self):
         self.assert_passes({".git/example": "# " + declaration(OTHER_PROJECT) + "\n" + HOLDER})

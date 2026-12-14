@@ -372,7 +372,7 @@ jobs:
       - name: One project name per repository
         run: |
           python3 - <<'PY'
-          import pathlib, re, sys
+          import hashlib, os, pathlib, re, sys
           # Match physical header lines, not declarations quoted inside serialized data.
           DECLARED = re.compile(
               r"^[ \t]*(?:(?:#+|//+|/\*+|\*+|<!--|--|%+)[ \t]*)?"
@@ -388,9 +388,34 @@ jobs:
               print("::error file=README.md::the README header must name the project")
               sys.exit(1)
           project = m.group(1)
+
+          # Approve exact upstream copies in the shared workflow, outside the scanned PR.
+          vendored = set()
+          if os.environ.get("GITHUB_REPOSITORY", "").lower() == "schmiedmayerlab/trove":
+              snapshot_root = pathlib.Path("TroveInfrastructure/validator/snapshot")
+              guide_revisions = (
+                  "8d5aada9d0c443f0feb0a373639d0ef98ad90897",
+                  "9979c5e1d9f2a67a05c8dcc78cf33e133f89171e",
+                  "aa185b756bc707fdaf3d202fa69f8061df9c2d6d",
+              )
+              notices = {
+                  "CONTRIBUTORS.md": "810dded37a1481d134ff84d1f2265b7148eb5b10772928b94fe75b5253866e6f",
+                  "LICENSE.md": "fe559430793e83df4d69764c04aa1be1c26ad414ee11d9a4b04282c4566f689b",
+              }
+              for revision in guide_revisions:
+                  for name, digest in notices.items():
+                      f = snapshot_root / revision / name
+                      if not f.exists() and not f.is_symlink():
+                          continue
+                      if (not f.is_file() or f.resolve() != f.absolute()
+                              or hashlib.sha256(f.read_bytes()).hexdigest() != digest):
+                          print(f"::error file={f}::upstream notice differs from its pinned copy")
+                          sys.exit(1)
+                      vendored.add(f)
+
           others = {}
           for f in pathlib.Path(".").rglob("*"):
-              if not f.is_file() or ".git/" in str(f): continue
+              if not f.is_file() or ".git/" in str(f) or f in vendored: continue
               try: text = f.read_text(errors="ignore")
               except Exception: continue
               if "source file is part of the" not in text: continue
