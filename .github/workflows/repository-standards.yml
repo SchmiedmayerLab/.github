@@ -94,98 +94,242 @@ jobs:
           DEFAULT_WORKFLOW_PERMISSIONS=$(gh api "repos/$REPO/actions/permissions/workflow" \
             --jq '.default_workflow_permissions' 2>/dev/null || echo read)
           export DEFAULT_WORKFLOW_PERMISSIONS
-          # resolve each caller's own pinned ref, so a branch under test is measured against itself
-          grep -rhoE 'SchmiedmayerLab/\.github/\.github/workflows/[A-Za-z0-9._-]+\.yml@\S+' \
-            .github/workflows | sed 's|.*@||' | sort -u | while IFS= read -r ref; do
-            dir="$RUNNER_TEMP/shared-$(printf '%s' "$ref" | tr -c 'A-Za-z0-9._-' '-')"
-            [ -d "$dir" ] && continue
-            git clone --quiet --depth 1 --branch "$ref" \
-              https://github.com/SchmiedmayerLab/.github.git "$dir" \
-              || echo "::warning::could not fetch the shared workflows at $ref"
-          done
           python3 - <<'PY'
-          import os, pathlib, re, sys, yaml
+          import functools, os, pathlib, re, subprocess, sys, tempfile, yaml
 
           RANK = {"none": 0, "read": 1, "write": 2}
+          # Documented GitHub Actions permission scopes and their allowed levels.
+          SCOPES = set("""actions artifact-metadata attestations checks code-quality contents copilot-requests deployments
+                          discussions id-token issues packages pages pull-requests security-events statuses vulnerability-alerts""".split())
           TEMP = pathlib.Path(os.environ["RUNNER_TEMP"])
           LOCAL = pathlib.Path(".github/workflows")
-
-          def shared_dir(ref):
-              slug = re.sub(r"[^A-Za-z0-9._-]", "-", ref)
-              return TEMP / f"shared-{slug}" / ".github/workflows"
-          # what a job inherits when it declares nothing; the restricted default grants only these two
+          FILENAME = r"[A-Za-z0-9_.-]+\.ya?ml"
+          PREFIX = ".github/workflows/"
+          SHARED_REPO = "SchmiedmayerLab/.github/"
+          SHARED = SHARED_REPO + PREFIX
+          URL = "https://github.com/SchmiedmayerLab/.github.git"
+          CALL = re.compile(rf"(?i:{re.escape(SHARED_REPO)}){re.escape(PREFIX)}({FILENAME})@(\S+)", re.ASCII)
           INHERITED = ({"__all__": "write"} if os.environ.get("DEFAULT_WORKFLOW_PERMISSIONS") == "write"
                        else {"contents": "read", "packages": "read"})
-          CALL = re.compile(r"SchmiedmayerLab/\.github/\.github/workflows/([\w.-]+\.yml)@(\S+)")
+
+
+          class WorkflowLoader(yaml.SafeLoader):
+              # GitHub treats an unquoted "on" as a string key.
+              yaml_implicit_resolvers = {
+                  key: [(tag, pattern) for tag, pattern in rules if tag != "tag:yaml.org,2002:bool"]
+                  for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+              }
+
+              def construct_mapping(self, node, deep=False):
+                  mapping = {}
+                  for key_node, value_node in node.value:
+                      if key_node.tag == "tag:yaml.org,2002:merge":
+                          raise ValueError("ambiguous YAML merge key")
+                      key = self.construct_object(key_node, deep=deep)
+                      if not isinstance(key, str) or key in mapping:
+                          raise ValueError("ambiguous YAML key (duplicate or non-string)")
+                      mapping[key] = self.construct_object(value_node, deep=deep)
+                  return mapping
+
+
+          WorkflowLoader.add_implicit_resolver(
+              "tag:yaml.org,2002:bool", re.compile(r"^(?:true|false)$", re.IGNORECASE), list("tTfF")
+          )
+
+
+          def git(directory, *args):
+              result = subprocess.run(["git", "-C", directory, *args], capture_output=True, text=True, timeout=30)
+              if result.returncode:
+                  raise ValueError(f"Git could not {args[0]} the requested workflow ref or file")
+              return result.stdout
+
+
+          @functools.cache
+          def resolve(ref):
+              directory = tempfile.mkdtemp(dir=TEMP)
+              git(directory, "init", "--quiet", "--bare")
+              pinned = re.fullmatch(r"[0-9a-fA-F]{40}", ref) is not None
+              if pinned:
+                  expected = ref.lower()
+                  target = expected
+              else:
+                  tag, branch = f"refs/tags/{ref}", f"refs/heads/{ref}"
+                  git(directory, "check-ref-format", branch)
+                  refs = dict((name, sha) for sha, name in
+                              (line.split("\t") for line in git(directory, "ls-remote", "--refs", "--", URL, tag, branch).splitlines()))
+                  target = tag if tag in refs else branch
+                  if target not in refs:
+                      raise ValueError("branch or tag does not exist")
+                  expected = refs[target]
+              git(directory, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", URL, target)
+              if git(directory, "rev-parse", "FETCH_HEAD").strip() != expected:
+                  raise ValueError("resolved object differs from its advertised ref or commit pin")
+              commit = git(directory, "rev-parse", "FETCH_HEAD^{commit}").strip()
+              if pinned and commit != expected:
+                  raise ValueError("full SHA must identify the workflow commit itself")
+              return directory, commit
+
+
+          @functools.cache
+          def load(name, location):
+              if location is None:
+                  path = LOCAL / name
+                  if path.is_symlink():
+                      raise ValueError("workflow file is a symlink")
+                  source = path.read_text(encoding="utf-8")
+              else:
+                  directory, commit = location
+                  path = PREFIX + name
+                  entry, _, filename = git(directory, "ls-tree", commit, "--", path).rstrip("\n").partition("\t")
+                  fields = entry.split()
+                  if filename != path or len(fields) != 3 or fields[0] not in {"100644", "100755"} or fields[1] != "blob":
+                      raise ValueError("workflow path is missing or is not a regular Git blob")
+                  source = git(directory, "cat-file", "blob", fields[2])
+              doc = yaml.load(source, Loader=WorkflowLoader)
+              if (not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict)
+                      or any(not isinstance(job, dict) for job in doc["jobs"].values())):
+                  raise ValueError("invalid workflow YAML")
+              triggers(doc)
+              declared(doc)
+              for job in doc["jobs"].values():
+                  declared(job)
+              return doc
+
 
           def declared(node):
-              p = node.get("permissions") if isinstance(node, dict) else None
-              if p is None:
+              if "permissions" not in node:
                   return None
-              if isinstance(p, str):
-                  return {"__all__": "read" if p == "read-all" else "write"}
-              return {k: str(v) for k, v in p.items()}
+              p = node["permissions"]
+              if isinstance(p, str) and p in {"read-all", "write-all"}:
+                  return {"__all__": p.removesuffix("-all")}
+              if not isinstance(p, dict):
+                  raise ValueError("invalid permissions declaration")
+              for scope, level in p.items():
+                  if (scope not in SCOPES or not isinstance(level, str) or level not in RANK
+                          or (scope in {"id-token", "copilot-requests"} and level == "read")
+                          or (scope == "vulnerability-alerts" and level == "write")):
+                      raise ValueError("invalid permissions scope or access level")
+              return p
+
 
           def needs(doc):
-              n = dict(declared(doc) or {})
-              for _, job in (doc.get("jobs") or {}).items():
+              required = dict(declared(doc) or {})
+              for job in doc["jobs"].values():
                   for k, v in (declared(job) or {}).items():
-                      if RANK.get(str(v), 0) > RANK.get(str(n.get(k, "none")), 0):
-                          n[k] = v
-              return {k: v for k, v in n.items() if RANK.get(str(v), 0) > 0}
+                      if RANK.get(v, 0) > RANK.get(required.get(k, "none"), 0):
+                          required[k] = v
+              return {k: v for k, v in required.items() if RANK.get(v, 0) > 0}
 
-          def load(path):
-              try:
-                  doc = yaml.safe_load(path.read_text(errors="ignore"))
-              except Exception as exc:
-                  print(f"::error file={path}::not valid YAML: {exc}")
-                  sys.exit(1)
-              return doc if isinstance(doc, dict) else {}
 
-          def requirement(name, ref):
-              path = shared_dir(ref) / name
-              if not path.exists():
+          def callee(uses, location):
+              if uses.startswith("./" + PREFIX):
+                  name = uses.removeprefix("./" + PREFIX)
+                  if not re.fullmatch(FILENAME, name):
+                      raise ValueError("invalid local reusable workflow path")
+                  return name, location
+              if not uses.lower().startswith(SHARED.lower()):
                   return None
-              doc = load(path)
-              on = doc.get("on", doc.get(True))
-              return needs(doc) if isinstance(on, dict) and "workflow_call" in on else None
+              match = CALL.fullmatch(uses)
+              if not match:
+                  raise ValueError("invalid shared reusable workflow reference")
+              return match[1], resolve(match[2])
+
+
+          def check_call(uses, grant, location, ancestors):
+              local_call = location is None and uses.startswith("./" + PREFIX)
+              try:
+                  target = callee(uses, location)
+                  if target is None:
+                      return False
+                  if local_call:
+                      path = LOCAL / target[0]
+                      if len(ancestors) == 1 and not path.exists() and not path.is_symlink():
+                          return False
+                  if target in ancestors or len(ancestors) >= 10:
+                      raise ValueError("cyclic or overly deep reusable workflow chain")
+                  doc = load(*target)
+                  if not local_call and "workflow_call" not in triggers(doc):
+                      raise ValueError("target does not declare workflow_call")
+                  if not doc["jobs"]:
+                      raise ValueError("target must declare at least one job")
+              except (ValueError, OSError, yaml.YAMLError, subprocess.TimeoutExpired) as exc:
+                  name = uses.split("/")[-1].split("@")[0]
+                  raise ValueError(f"cannot read reusable workflow {name} ({uses}): {exc}") from exc
+
+              short = [f"{k}: {v}" for k, v in sorted(needs(doc).items())
+                       if RANK[v] > RANK.get(grant.get("__all__", grant.get(k, "none")), 0)]
+              if short:
+                  raise ValueError(f"does not grant {', '.join(short)}, which {uses} requires")
+              if not local_call or uses in wrappers:
+                  for name, nested in doc["jobs"].items():
+                      try:
+                          check_call(str(nested.get("uses", "")), effective_grant(doc, nested, grant), target[1], (*ancestors, target))
+                      except ValueError as exc:
+                          raise ValueError(f"via {uses} job '{name}': {exc}") from exc
+              if local_call and uses in wrappers:
+                  verified_wrappers.add(uses)
+              return True
+
+
+          def effective_grant(doc, job, inherited):
+              grant = declared(job)
+              if grant is None:
+                  grant = declared(doc)
+              return inherited if grant is None else grant
+
+
+          def triggers(doc):
+              events = doc.get("on")
+              if isinstance(events, str):
+                  return {events}
+              if isinstance(events, (dict, list)):
+                  if any(not isinstance(event, str) for event in events):
+                      raise ValueError("invalid workflow triggers")
+                  return set(events)
+              return set()
+
 
           failed = False
+          documents = {}
           for f in sorted(LOCAL.glob("*.y*ml")):
-              doc = load(f)
-              top = declared(doc)
-              for name, job in (doc.get("jobs") or {}).items():
-                  if not isinstance(job, dict):
-                      continue
-                  uses = str(job.get("uses", ""))
-                  m = CALL.match(uses)
-                  if m:
-                      need = requirement(m.group(1), m.group(2))
-                      if need is None:
-                          # the ref could not be fetched, or declares no workflow_call; not this repository's fault
-                          print(f"::notice file={f}::could not read {m.group(1)} at {m.group(2)}, skipping its permission check")
-                          continue
-                  elif uses.startswith("./.github/workflows/"):
-                      callee = LOCAL / uses.split("/")[-1]
-                      if not callee.exists():
-                          continue
-                      need = needs(load(callee))
-                  else:
-                      continue
-                  # an explicit `permissions: {}` grants nothing and must not fall through
-                  grant = declared(job)
-                  if grant is None:
-                      grant = top if top is not None else INHERITED
-                  if "__all__" in grant:
-                      short = [f"{k}: {v}" for k, v in sorted(need.items())
-                               if RANK[str(v)] > RANK[grant["__all__"]]]
-                  else:
-                      short = [f"{k}: {v}" for k, v in sorted(need.items())
-                               if RANK[str(v)] > RANK.get(str(grant.get(k, "none")), 0)]
-                  if short:
-                      print(f"::error file={f}::job '{name}' does not grant {', '.join(short)}, "
-                            f"which the workflow it calls requires")
+              try:
+                  documents[f] = load(f.name, None)
+              except (ValueError, OSError, yaml.YAMLError) as exc:
+                  print(f"::error file={f}::{exc}")
+                  failed = True
+
+          local_calls = {"./" + f.as_posix(): {str(job.get("uses", "")) for job in doc["jobs"].values()}
+                         for f, doc in documents.items()}
+          called = {uses for calls in local_calls.values() for uses in calls}
+          # Carry grants through local call chains that reach the shared repository.
+          wrappers = {path for path, calls in local_calls.items() if any(uses.lower().startswith(SHARED.lower()) for uses in calls)}
+          while True:
+              expanded = wrappers | {path for path, calls in local_calls.items() if calls & wrappers}
+              if expanded == wrappers:
+                  break
+              wrappers = expanded
+
+          verified_wrappers = set()
+          deferred_wrappers = {}
+          for f, doc in documents.items():
+              # An invoked wrapper inherits from its caller, not the repository default.
+              path = "./" + f.as_posix()
+              if path in wrappers and path in called and triggers(doc) == {"workflow_call"}:
+                  deferred_wrappers[path] = f
+                  continue
+              for name, job in doc["jobs"].items():
+                  try:
+                      uses = str(job.get("uses", ""))
+                      if check_call(uses, effective_grant(doc, job, INHERITED), None, ((f.name, None),)):
+                          print(f"Checked {f} job '{name}' -> {uses}")
+                  except ValueError as exc:
+                      print(f"::error file={f}::job '{name}' {exc}")
                       failed = True
+
+          for path, f in deferred_wrappers.items():
+              if path not in verified_wrappers:
+                  print(f"::error file={f}::shared workflow wrapper was not verified from a local entry point")
+                  failed = True
 
           sys.exit(1 if failed else 0)
           PY
