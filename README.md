@@ -111,6 +111,7 @@ than the workflow it calls requires.
 | Workflow | Use |
 |---|---|
 | [`firebase-deploy.yml`](#deploy-firebase) | Deploy Firebase projects. |
+| [`firebase-deploy-workload-identity.yml`](#deploy-firebase-with-workload-identity-federation) | Deploy Firebase projects without a service account key. |
 | [`npm-pages.yml`](#build-and-deploy-npm-project-pages) | Build and deploy an npm or pnpm project to GitHub Pages. |
 | [`npm-publish.yml`](#publish-npm-packages) | Safely publish a fixed-version npm package or workspace release from an npm or pnpm project. |
 | [`npm-test-coverage.yml`](#test-npm-package-and-upload-coverage) | Test an npm or pnpm package and upload coverage to Codecov. |
@@ -694,6 +695,27 @@ jobs:
       arguments: --only hosting
     secrets:
       GOOGLE_APPLICATION_CREDENTIALS_BASE64: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS_BASE64 }}
+```
+
+##### Deploy Firebase With Workload Identity Federation
+
+[`firebase-deploy-workload-identity.yml`](.github/workflows/firebase-deploy-workload-identity.yml) deploys like [`firebase-deploy.yml`](#deploy-firebase), but authenticates through [Workload Identity Federation](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines) instead of a service account key.
+Use it when a Google Cloud organization does not allow service account keys.
+The job exchanges its GitHub OIDC token for short-lived credentials of `serviceAccount`, so the caller must grant `id-token: write`.
+The credentials file lands in the workspace root as `gha-creds-*.json`; ignore it in `firebase.json` if a Hosting `public` directory or a Functions `source` is the repository root.
+
+```yml
+jobs:
+  firebase:
+    name: Deploy Firebase
+    uses: SchmiedmayerLab/.github/.github/workflows/firebase-deploy-workload-identity.yml@v0.5
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      arguments: --only hosting
+      workloadIdentityProvider: projects/123456789/locations/global/workloadIdentityPools/github/providers/github
+      serviceAccount: firebase-deployer@my-project.iam.gserviceaccount.com
 ```
 
 ##### Node.js Project Requirements
