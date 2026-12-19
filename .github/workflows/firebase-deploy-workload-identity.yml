@@ -1,0 +1,122 @@
+#
+# This source file is part of the Schmiedmayer Lab open-source organization
+#
+# SPDX-FileCopyrightText: 2026 Schmiedmayer Lab and the project authors (see CONTRIBUTORS.md)
+#
+# SPDX-License-Identifier: MIT
+#
+
+name: Deploy Firebase With Workload Identity Federation
+
+on:
+  workflow_call:
+    inputs:
+      nodeVersion:
+        description: |
+          Node.js version spec to use in SemVer notation.
+        required: false
+        type: string
+        default: '24'
+      path:
+        description: |
+          The path where the project is located. Defaults to $GITHUB_WORKSPACE.
+        required: false
+        type: string
+        default: '.'
+      customcommand:
+        description: |
+          Custom command to execute before deployment. Can be used to install dependencies for Cloud Functions.
+        required: false
+        type: string
+        default: ''
+      arguments:
+        description: |
+          Arguments passed to the `firebase deploy` command.
+        required: false
+        type: string
+        default: ''
+      environment:
+        description: |
+          GitHub deployment environment to optionally adjust access to variables and secrets with additional protection rules.
+          https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment
+        required: false
+        type: string
+        default: ''
+      workingDirectory:
+        description: |
+          The working directory for the GitHub Actions workflow. Defaults to $GITHUB_WORKSPACE.
+        required: false
+        type: string
+        default: '.'
+      workloadIdentityProvider:
+        description: |
+          Full resource name of the Workload Identity Federation provider,
+          such as `projects/123456789/locations/global/workloadIdentityPools/github/providers/github`.
+          Its attribute condition must accept the caller repository and deployment environment.
+          You can learn more at https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines.
+        required: true
+        type: string
+      serviceAccount:
+        description: |
+          Email of the service account the deployment impersonates.
+          The provider's principals need `roles/iam.workloadIdentityUser` on it.
+          It needs the permissions documented at https://firebase.google.com/docs/projects/iam/permissions.
+        required: true
+        type: string
+    secrets:
+      ENV_FILE:
+        description: |
+          Contents of a .env file to inject before Firebase deployment.
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deployfirebase:
+    name: Deploy Firebase
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.path }}
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check environment
+        run: |
+            echo "github-hosted: ${{ runner.environment == 'github-hosted' }}"
+            echo "environment: ${{ inputs.environment }}"
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.nodeVersion }}
+          package-manager-cache: false
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'microsoft'
+          java-version: '17'
+      - name: Install Firebase CLI tools
+        run: npm install -g firebase-tools
+      - name: Create .env file
+        env:
+          ENV_FILE_CONTENTS: ${{ secrets.ENV_FILE }}
+          WORKING_DIRECTORY: ${{ inputs.workingDirectory }}
+        run: |
+          if [ -z "$ENV_FILE_CONTENTS" ]; then
+            exit 0
+          fi
+
+          mkdir -p "$WORKING_DIRECTORY"
+          printf '%s' "$ENV_FILE_CONTENTS" > "$WORKING_DIRECTORY/.env"
+      - name: Run custom command
+        if: ${{ inputs.customcommand != '' }}
+        run: ${{ inputs.customcommand }}
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ inputs.workloadIdentityProvider }}
+          service_account: ${{ inputs.serviceAccount }}
+      - name: Deploy to Firebase
+        run: firebase deploy ${{ inputs.arguments }}
