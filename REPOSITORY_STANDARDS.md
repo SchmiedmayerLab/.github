@@ -305,9 +305,17 @@ updates:
     directory: "/"
     patterns: ["*"]
     multi-ecosystem-group: "weekly-dependencies"
+    cooldown:
+      default-days: 7
+      exclude: ["SchmiedmayerLab/*"]
 ```
 
-Add one entry per ecosystem the repository has, all pointing at the same group. Using `groups:`
+The cooldown holds back version updates until a release is seven days old. It does not delay
+security updates. The organization's own workflows and actions are excluded.
+
+Add one entry per ecosystem the repository has, all pointing at the same group and with the same
+seven-day cooldown. An entry covers only the directories it names, so list every folder with a
+manifest, including `/.github/actions/*` for composite actions. Using `groups:`
 inside a single `updates:` entry instead produces one pull request **per ecosystem**, and omitting
 the file entirely means version updates never run at all.
 
