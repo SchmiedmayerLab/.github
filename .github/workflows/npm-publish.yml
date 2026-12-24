@@ -30,6 +30,13 @@ on:
         required: false
         type: string
         default: ".nvmrc"
+      allowBranchPrereleases:
+        description: >-
+          Accept a published GitHub prerelease whose commit is not on the default branch.
+          Requires a semantic prerelease version and an annotated tag with a verified signature.
+        required: false
+        type: boolean
+        default: false
       dryRun:
         description: Plan, version, build, and verify packages without publishing.
         required: false
@@ -68,13 +75,30 @@ jobs:
       - name: Validate release source
         if: ${{ !inputs.dryRun }}
         env:
+          ALLOW_BRANCH_PRERELEASES: ${{ inputs.allowBranchPrereleases }}
+          BOOTSTRAP_PACKAGES: ${{ inputs.bootstrapPackages }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_ACTION: ${{ github.event.action }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
+          PACKAGE_VERSION: ${{ inputs.packageVersion || github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
           RELEASE_REF: ${{ github.ref }}
           RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
+          BRANCH_PRERELEASE=false
+          if [ "$ALLOW_BRANCH_PRERELEASES" = "true" ] && [ "$EVENT_NAME" = "release" ]; then
+            # The release plan validates the complete version; a hyphen in build metadata is not a prerelease.
+            if [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+              BRANCH_PRERELEASE=true
+            fi
+            if [ "$RELEASE_PRERELEASE" != "$BRANCH_PRERELEASE" ]; then
+              echo "The GitHub prerelease flag ($RELEASE_PRERELEASE) does not match version $PACKAGE_VERSION."
+              exit 1
+            fi
+          fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ "$RELEASE_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
               echo "Manual releases must run from the default branch ($DEFAULT_BRANCH)."
@@ -86,8 +110,42 @@ jobs:
               exit 1
             fi
           elif ! git merge-base --is-ancestor "$RELEASE_SHA" "origin/$DEFAULT_BRANCH"; then
-            echo "Release candidate $RELEASE_SHA is not part of $DEFAULT_BRANCH."
-            exit 1
+            if [ "$BRANCH_PRERELEASE" != "true" ]; then
+              echo "Release candidate $RELEASE_SHA is not part of $DEFAULT_BRANCH."
+              exit 1
+            fi
+            if [ "$EVENT_ACTION" != "published" ]; then
+              echo "Prerelease $PACKAGE_VERSION must be started by publishing its GitHub release, not by the action $EVENT_ACTION."
+              exit 1
+            fi
+            if [ "$PACKAGE_VERSION" != "$RELEASE_TAG" ] || [ "$RELEASE_REF" != "refs/tags/$RELEASE_TAG" ]; then
+              echo "Prerelease $PACKAGE_VERSION must be published from the tag of the same name."
+              exit 1
+            fi
+            if [ -n "$BOOTSTRAP_PACKAGES" ]; then
+              # npm also assigns latest to the first version of a package, whatever tag it is published with.
+              echo "Packages can only be bootstrapped from $DEFAULT_BRANCH."
+              exit 1
+            fi
+            if ! TAG_OBJECT="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
+              --jq '.object | select(.type == "tag") | .sha')"; then
+              echo "Prerelease tag $RELEASE_TAG could not be read from GitHub."
+              exit 1
+            fi
+            if [ -z "$TAG_OBJECT" ]; then
+              echo "Prerelease tag $RELEASE_TAG must be annotated and signed."
+              exit 1
+            fi
+            if ! VERIFIED_TARGET="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
+              --jq 'select(.verification.verified) | "\(.tag) \(.object.type) \(.object.sha)"')"; then
+              echo "The signature of prerelease tag $RELEASE_TAG could not be read from GitHub."
+              exit 1
+            fi
+            if [ "$VERIFIED_TARGET" != "$RELEASE_TAG commit $RELEASE_SHA" ]; then
+              echo "Prerelease tag $RELEASE_TAG needs a verified signature and must point to commit $RELEASE_SHA."
+              exit 1
+            fi
+            echo "Publishing prerelease $RELEASE_TAG from $RELEASE_SHA, which is not part of $DEFAULT_BRANCH."
           fi
       - name: Set up Node.js and install dependencies
         uses: $/actions/setup-node-project

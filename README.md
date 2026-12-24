@@ -754,6 +754,9 @@ jobs:
 
 Manual release callers pass their dispatch input as `packageVersion`.
 
+Releases must come from the default branch.
+With `allowBranchPrereleases: true`, a GitHub prerelease such as `0.2.0-alpha.1` can also come from another branch, if its tag is annotated and signed.
+
 For the first publication of a new package, temporarily pass its package name in `bootstrapPackages` and expose a short-lived granular `NPM_TOKEN` with read/write scope access and **Bypass two-factor authentication** enabled.
 The token is available only to the bootstrap step.
 After publication, the workflow summary provides the interactive `npm trust` commands required to authorize `deployment.yml` with npm 11.15.0 or later; remove the token after a subsequent OIDC publication succeeds.
