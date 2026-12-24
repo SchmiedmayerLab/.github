@@ -754,6 +754,17 @@ jobs:
 
 Manual release callers pass their dispatch input as `packageVersion`.
 
+Releases must come from the default branch: a published release from a commit it contains, a manual run from its current head.
+Set `allowBranchPrereleases: true` to also accept a published prerelease, such as `0.2.0-alpha.1`, from any other commit.
+Its GitHub release must have the prerelease flag, and its tag must be the version itself, annotated, and signed with a signature that GitHub verifies.
+With this input, a release whose prerelease flag and version disagree is refused, also on the default branch.
+Rerunning a refused release does not pick up a corrected flag; delete the GitHub release and publish it again.
+Prereleases use the npm `next` tag, and packages that are not yet on npm can only be bootstrapped from the default branch.
+
+These checks validate the release, and do not control who can publish.
+npm trusts the repository and the caller workflow file name, and a release runs the workflow file and package scripts of the tagged commit.
+The publishing job uses no deployment environment, so leave the environment of the npm Trusted Publisher empty.
+
 For the first publication of a new package, temporarily pass its package name in `bootstrapPackages` and expose a short-lived granular `NPM_TOKEN` with read/write scope access and **Bypass two-factor authentication** enabled.
 The token is available only to the bootstrap step.
 After publication, the workflow summary provides the interactive `npm trust` commands required to authorize `deployment.yml` with npm 11.15.0 or later; remove the token after a subsequent OIDC publication succeeds.
