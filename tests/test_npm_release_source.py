@@ -12,9 +12,14 @@ import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/npm-publish.yml"
 
-# Answers the two tag requests from the local repository and applies the --jq filter of the workflow.
+# Answers the tag requests from the local repository and applies the --jq filter of the workflow.
+# TAG_NAME and TAG_TYPE replace what the tag object reports; UNREADABLE fails the requests that contain it.
 FAKE_GH = """#!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${UNREADABLE:-}" && "$2" == *"$UNREADABLE"* ]]; then
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
 case "$2" in
   */git/ref/heads/*) jq -n --arg sha "$(git rev-parse origin/main)" '{object: {sha: $sha}}' ;;
   */git/ref/tags/*)
@@ -24,8 +29,8 @@ case "$2" in
   */git/tags/*)
     OBJECT="${2##*/}"
     jq -n --argjson verified "$TAG_VERIFIED" \\
-      --arg tag "$(git cat-file tag "$OBJECT" | sed -n 's/^tag //p')" \\
-      --arg type "$(git cat-file tag "$OBJECT" | sed -n 's/^type //p')" \\
+      --arg tag "${TAG_NAME:-$(git cat-file tag "$OBJECT" | sed -n 's/^tag //p')}" \\
+      --arg type "${TAG_TYPE:-$(git cat-file tag "$OBJECT" | sed -n 's/^type //p')}" \\
       --arg sha "$(git rev-parse "$OBJECT^{}")" \\
       '{tag: $tag, object: {sha: $sha, type: $type}, verification: {verified: $verified}}' ;;
   *) exit 1 ;;
@@ -78,6 +83,7 @@ class ReleaseSourceTests(unittest.TestCase):
             "ALLOW_BRANCH_PRERELEASES": "true",
             "BOOTSTRAP_PACKAGES": "",
             "DEFAULT_BRANCH": "main",
+            "EVENT_ACTION": "published",
             "EVENT_NAME": "release",
             "GITHUB_REPOSITORY": "example/example",
             "RELEASE_PRERELEASE": "",
@@ -124,7 +130,25 @@ class ReleaseSourceTests(unittest.TestCase):
         self.git("tag", "-a", "-m", "moved", "0.2.0-alpha.1", self.main)
         self.assertRefused(self.run_script(
             RELEASE_PRERELEASE="true", RELEASE_REF="refs/tags/0.2.0-alpha.1", RELEASE_SHA=self.branch,
-            RELEASE_TAG="0.2.0-alpha.1", PACKAGE_VERSION="0.2.0-alpha.1", TAG_VERIFIED="true"), "must point to")
+            RELEASE_TAG="0.2.0-alpha.1", PACKAGE_VERSION="0.2.0-alpha.1", TAG_VERIFIED="true"), "must point to commit")
+
+    def test_tag_object_must_have_the_release_name_and_a_commit(self):
+        self.assertRefused(self.validate("0.2.0-alpha.1", self.branch, True, TAG_NAME="0.2.0-alpha"),
+                           "must point to commit")
+        self.assertRefused(self.validate("0.2.0-alpha.2", self.branch, True, TAG_TYPE="tag"),
+                           "must point to commit")
+
+    def test_unreadable_tag(self):
+        self.assertRefused(self.validate("0.2.0-alpha.1", self.branch, True, UNREADABLE="/git/ref/tags/"),
+                           "tag 0.2.0-alpha.1 could not be read")
+        self.assertRefused(self.validate("0.2.0-alpha.2", self.branch, True, UNREADABLE="/git/tags/"),
+                           "signature of prerelease tag 0.2.0-alpha.2 could not be read")
+
+    def test_only_publishing_the_release_starts_a_branch_prerelease(self):
+        for number, action in enumerate(("created", "edited", "deleted", "prereleased")):
+            with self.subTest(action=action):
+                self.assertRefused(self.validate(f"0.2.0-alpha.{number}", self.branch, True, EVENT_ACTION=action),
+                                   "must be started by publishing")
 
     def test_version_must_be_the_tag(self):
         self.assertRefused(self.validate("0.2.0-alpha.1", self.branch, True, PACKAGE_VERSION="0.2.0-alpha.2"),

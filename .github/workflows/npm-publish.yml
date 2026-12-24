@@ -78,6 +78,7 @@ jobs:
           ALLOW_BRANCH_PRERELEASES: ${{ inputs.allowBranchPrereleases }}
           BOOTSTRAP_PACKAGES: ${{ inputs.bootstrapPackages }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EVENT_ACTION: ${{ github.event.action }}
           EVENT_NAME: ${{ github.event_name }}
           GH_TOKEN: ${{ github.token }}
           PACKAGE_VERSION: ${{ inputs.packageVersion || github.event.release.tag_name }}
@@ -113,6 +114,10 @@ jobs:
               echo "Release candidate $RELEASE_SHA is not part of $DEFAULT_BRANCH."
               exit 1
             fi
+            if [ "$EVENT_ACTION" != "published" ]; then
+              echo "Prerelease $PACKAGE_VERSION must be started by publishing its GitHub release, not by the action $EVENT_ACTION."
+              exit 1
+            fi
             if [ "$PACKAGE_VERSION" != "$RELEASE_TAG" ] || [ "$RELEASE_REF" != "refs/tags/$RELEASE_TAG" ]; then
               echo "Prerelease $PACKAGE_VERSION must be published from the tag of the same name."
               exit 1
@@ -122,16 +127,22 @@ jobs:
               echo "Packages can only be bootstrapped from $DEFAULT_BRANCH."
               exit 1
             fi
-            TAG_OBJECT="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
-              --jq '.object | select(.type == "tag") | .sha')"
+            if ! TAG_OBJECT="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
+              --jq '.object | select(.type == "tag") | .sha')"; then
+              echo "Prerelease tag $RELEASE_TAG could not be read from GitHub."
+              exit 1
+            fi
             if [ -z "$TAG_OBJECT" ]; then
               echo "Prerelease tag $RELEASE_TAG must be annotated and signed."
               exit 1
             fi
-            VERIFIED_TARGET="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
-              --jq 'select(.verification.verified) | "\(.tag) \(.object.type) \(.object.sha)"')"
+            if ! VERIFIED_TARGET="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
+              --jq 'select(.verification.verified) | "\(.tag) \(.object.type) \(.object.sha)"')"; then
+              echo "The signature of prerelease tag $RELEASE_TAG could not be read from GitHub."
+              exit 1
+            fi
             if [ "$VERIFIED_TARGET" != "$RELEASE_TAG commit $RELEASE_SHA" ]; then
-              echo "Prerelease tag $RELEASE_TAG needs a verified signature and must point to $RELEASE_SHA."
+              echo "Prerelease tag $RELEASE_TAG needs a verified signature and must point to commit $RELEASE_SHA."
               exit 1
             fi
             echo "Publishing prerelease $RELEASE_TAG from $RELEASE_SHA, which is not part of $DEFAULT_BRANCH."
