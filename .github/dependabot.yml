@@ -12,7 +12,12 @@ multi-ecosystem-groups:
     schedule:
       interval: "weekly"
 updates:
+  # The second directory holds the composite actions of this repository.
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories: ["/", "/actions/*"]
     patterns: ["*"]
     multi-ecosystem-group: "weekly-dependencies"
+    cooldown:
+      default-days: 7
+      # The match is case-sensitive, and some workflows use the lowercase spelling.
+      exclude: ["SchmiedmayerLab/*", "schmiedmayerlab/*"]
