@@ -53,7 +53,7 @@ audits and re-applies it. Run it after creating a repository.
 | Wikis, Projects | disabled |
 | Secret scanning and push protection | enabled on every public repository |
 | Dependabot security updates | enabled |
-| Dependabot version updates | grouped, weekly, via `.github/dependabot.yml` |
+| Dependabot version updates | grouped, monthly, via `.github/dependabot.yml` |
 | Default workflow permissions | read |
 | Required status checks | the four `Standards / …` contexts |
 

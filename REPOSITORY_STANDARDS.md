@@ -291,20 +291,20 @@ together.
 ### Dependabot grouping has no API
 
 GitHub exposes no endpoint for it, so the script cannot set it. It is configured in
-`.github/dependabot.yml` and travels in a pull request. One weekly pull request across every
+`.github/dependabot.yml` and travels in a pull request. One monthly pull request across every
 ecosystem:
 
 ```yaml
 version: 2
 multi-ecosystem-groups:
-  weekly-dependencies:
+  monthly-dependencies:
     schedule:
-      interval: "weekly"
+      interval: "monthly"
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     patterns: ["*"]
-    multi-ecosystem-group: "weekly-dependencies"
+    multi-ecosystem-group: "monthly-dependencies"
     cooldown:
       default-days: 7
       exclude: ["SchmiedmayerLab/*"]
